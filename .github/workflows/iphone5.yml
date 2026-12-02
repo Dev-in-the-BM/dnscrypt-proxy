@@ -1,0 +1,149 @@
+name: Build dnscrypt-proxy for iPhone 5
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Legacy upstream version to build
+        type: choice
+        options:
+          - '2.0.44'
+          - '2.0.19'
+        default: '2.0.44'
+  push:
+    paths:
+      - '.github/workflows/iphone5.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version || '2.0.44' }}
+      GOOS: darwin
+      GOARCH: arm
+      GOARM: '7'
+      CGO_ENABLED: '1'
+      GO111MODULE: 'on'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version || '2.0.44' }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.14.15'
+          cache: false
+
+      - name: Install pinned iOS SDK and cross-toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libtinfo5 libtinfo6 libxml2 libbsd0 file xz-utils
+          mkdir -p "$RUNNER_TEMP/ios-tools" "$RUNNER_TEMP/ios-sdk"
+          curl -fL --retry 3 https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz | tar -xJ -C "$RUNNER_TEMP/ios-tools"
+          curl -fL --retry 3 https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS10.3.sdk.tar.xz | tar -xJ -C "$RUNNER_TEMP/ios-sdk"
+          TOOLBIN="$RUNNER_TEMP/ios-tools/linux/iphone/bin"
+          SDK="$RUNNER_TEMP/ios-sdk/iPhoneOS10.3.sdk"
+          test -x "$TOOLBIN/clang"
+          test -d "$SDK/usr/lib"
+          ls -l "$TOOLBIN"
+          LINKER=""
+          for candidate in "$TOOLBIN/ld64" "$TOOLBIN/ld" "$TOOLBIN/arm64-apple-darwin14-ld"; do
+            if [ -x "$candidate" ]; then LINKER="$candidate"; break; fi
+          done
+          test -n "$LINKER"
+          echo "$TOOLBIN" >> "$GITHUB_PATH"
+          echo "IOS_TOOLBIN=$TOOLBIN" >> "$GITHUB_ENV"
+          echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
+          echo "IOS_LINKER=$LINKER" >> "$GITHUB_ENV"
+          "$TOOLBIN/clang" --version
+
+      - name: Compile and inspect ARMv7 executable
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/wrappers" "$GITHUB_WORKSPACE/dist"
+          cat > "$RUNNER_TEMP/wrappers/ios-cc" <<'EOF'
+          #!/usr/bin/env bash
+          set -e
+          compiler="$IOS_TOOLBIN/clang"
+          if [[ "$(basename "$0")" == ios-cxx ]]; then compiler="$IOS_TOOLBIN/clang++"; fi
+          link_flags=("-fuse-ld=$IOS_LINKER")
+          for arg in "$@"; do
+            case "$arg" in
+              -c|-E|-S|-fsyntax-only|-dM|-###) link_flags=(); break ;;
+            esac
+          done
+          exec "$compiler" -target armv7-apple-ios10.0 -isysroot "$IOS_SDK" "${link_flags[@]}" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/wrappers/ios-cc"
+          ln -s ios-cc "$RUNNER_TEMP/wrappers/ios-cxx"
+          export CC="$RUNNER_TEMP/wrappers/ios-cc"
+          export CXX="$RUNNER_TEMP/wrappers/ios-cxx"
+          export CGO_CFLAGS="-miphoneos-version-min=10.0"
+          export CGO_CXXFLAGS="$CGO_CFLAGS"
+          export CGO_LDFLAGS="$CGO_CFLAGS"
+          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/smoke.c"
+          "$CC" "$RUNNER_TEMP/smoke.c" -o "$RUNNER_TEMP/smoke"
+          file "$RUNNER_TEMP/smoke"
+          go version
+          go env GOOS GOARCH GOARM CGO_ENABLED
+          if [ -f go.mod ]; then
+            go build -mod=vendor -trimpath -ldflags='-s -w -linkmode=external' -o dist/dnscrypt-proxy ./dnscrypt-proxy
+          else
+            export GO111MODULE=off
+            export GOPATH="$RUNNER_TEMP/gopath"
+            mkdir -p "$GOPATH/src/github.com/DNSCrypt"
+            ln -s "$GITHUB_WORKSPACE" "$GOPATH/src/github.com/DNSCrypt/dnscrypt-proxy"
+            cd "$GOPATH/src/github.com/DNSCrypt/dnscrypt-proxy/dnscrypt-proxy"
+            go build -ldflags='-s -w -linkmode=external' -o "$GITHUB_WORKSPACE/dist/dnscrypt-proxy" .
+            cd "$GITHUB_WORKSPACE"
+          fi
+          file dist/dnscrypt-proxy | tee dist/binary-info.txt
+          grep -Eiq 'Mach-O.*(armv7|arm v7)' dist/binary-info.txt
+          "$IOS_TOOLBIN/ldid" -S dist/dnscrypt-proxy
+          "$IOS_TOOLBIN/llvm-objdump" --macho --private-headers dist/dnscrypt-proxy | tee -a dist/binary-info.txt
+          grep -q 'LC_VERSION_MIN_IPHONEOS' dist/binary-info.txt
+          grep -A4 'LC_VERSION_MIN_IPHONEOS' dist/binary-info.txt | grep -Eq 'version[[:space:]]+10\.0(\.0)?$'
+
+      - name: Package rootful Zebra DEB
+        shell: bash
+        run: |
+          set -euxo pipefail
+          pkg="$RUNNER_TEMP/package"
+          install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/etc/dnscrypt-proxy" "$pkg/usr/share/doc/dnscrypt-proxy"
+          install -m 755 dist/dnscrypt-proxy "$pkg/usr/bin/dnscrypt-proxy"
+          install -m 644 dnscrypt-proxy/example-dnscrypt-proxy.toml "$pkg/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
+          for config in dnscrypt-proxy/example-*.txt; do
+            install -m 644 "$config" "$pkg/etc/dnscrypt-proxy/"
+          done
+          install -m 644 LICENSE "$pkg/usr/share/doc/dnscrypt-proxy/copyright"
+          cat > "$pkg/DEBIAN/control" <<EOF
+          Package: org.dnscrypt.proxy.legacy
+          Name: DNSCrypt Proxy (Legacy)
+          Version: $VERSION-1
+          Architecture: iphoneos-arm
+          Maintainer: DNSCrypt legacy build
+          Section: Networking
+          Depends: firmware (>= 10.0)
+          Description: Experimental ARMv7 build of dnscrypt-proxy for jailbroken iOS.
+           Includes the original example configuration. Does not start a service
+           or modify system DNS settings automatically.
+          EOF
+          printf '/etc/dnscrypt-proxy/dnscrypt-proxy.toml\n' > "$pkg/DEBIAN/conffiles"
+          dpkg-deb -Zgzip --root-owner-group --build "$pkg" "dist/dnscrypt-proxy-$VERSION-iphoneos-arm.deb"
+          dpkg-deb --info "dist/dnscrypt-proxy-$VERSION-iphoneos-arm.deb"
+          dpkg-deb --contents "dist/dnscrypt-proxy-$VERSION-iphoneos-arm.deb"
+          (cd dist && sha256sum dnscrypt-proxy *.deb > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dnscrypt-proxy-${{ env.VERSION }}-ios-armv7
+          path: dist/
+          if-no-files-found: error
